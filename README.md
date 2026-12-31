@@ -48,6 +48,8 @@ Inside Docker Compose, the `api` container waits for `db` to pass its health che
 
 ### Local Development (without Docker for the API)
 
+Requires Python **3.12+**.
+
 1. Create and activate the virtual environment, then install pinned dependencies:
    ```powershell
    python -m venv .venv
