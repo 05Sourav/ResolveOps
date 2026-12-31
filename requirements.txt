@@ -1,0 +1,4 @@
+fastapi==0.162.5
+pydantic==2.14.4
+pydantic-settings==2.15.0
+uvicorn[standard]==0.54.0
