@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     app_env: Literal["local", "test", "staging", "production"] = "local"
     log_level: str = "INFO"
     database_url: str = "postgresql://resolveops:resolveops_local_dev@localhost:5432/resolveops"
+    llm_provider: Literal["mock", "gemini"] = "mock"
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-2.5-flash"
 
 
 @lru_cache
