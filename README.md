@@ -28,31 +28,41 @@ ResolveOps/
 
 ## Quick Start (Phase 0)
 
-1. Copy environment template:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
+From a fresh clone, copy the environment template and start the full stack (Postgres + `pgvector` and the FastAPI server):
 
-2. Create and activate the virtual environment, then install pinned dependencies:
+```powershell
+Copy-Item .env.example .env
+docker compose up -d --build
+```
+
+*(On macOS/Linux, use `cp .env.example .env`.)*
+
+Check service status and hit `/health`:
+
+```powershell
+docker compose ps
+curl http://127.0.0.1:8000/health
+```
+
+Inside Docker Compose, the `api` container waits for `db` to pass its health check and connects over the Compose network using host `db` (not `localhost`).
+
+### Local Development (without Docker for the API)
+
+1. Create and activate the virtual environment, then install pinned dependencies:
    ```powershell
    python -m venv .venv
    .\.venv\Scripts\Activate.ps1
    pip install -r requirements.txt -r requirements-dev.txt
    ```
 
-3. Start Postgres with `pgvector`:
+2. Run only the database in Docker (your `.env` `DATABASE_URL` uses `localhost`):
    ```powershell
-   docker compose up -d
+   docker compose up -d db
    ```
 
-4. Start the API:
+3. Start the API locally:
    ```powershell
    uvicorn app.main:app --reload
-   ```
-
-5. Check health:
-   ```powershell
-   curl http://127.0.0.1:8000/health
    ```
 
 ## Checks (CI)
