@@ -35,3 +35,6 @@ Thumbs.db
 pgdata/
 *.db
 *.sqlite3
+
+# Local reference documents
+AI Support Operations Agent Build Guide.pdf
