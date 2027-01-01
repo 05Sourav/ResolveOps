@@ -2,24 +2,11 @@ from datetime import UTC
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.db.models import ActionLog, Customer, Payment, Refund, Subscription, Ticket
 from app.db.seed import seed_database
 from app.db.session import SessionLocal
-
-
-def _db_available() -> bool:
-    try:
-        with SessionLocal() as session:
-            session.execute(text("SELECT 1"))
-        return True
-    except Exception:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _db_available(), reason="Postgres not available")
 
 
 def test_seed_is_idempotent() -> None:

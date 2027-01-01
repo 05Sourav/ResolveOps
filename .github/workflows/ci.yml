@@ -9,6 +9,24 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg16
+        env:
+          POSTGRES_USER: resolveops
+          POSTGRES_PASSWORD: resolveops_local_dev
+          POSTGRES_DB: resolveops
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U resolveops -d resolveops"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://resolveops:resolveops_local_dev@localhost:5432/resolveops
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -32,6 +50,11 @@ jobs:
 
       - name: Format check (ruff)
         run: ruff format --check .
+
+      - name: Run migrations and seed database
+        run: |
+          alembic upgrade head
+          python -m app.db.seed
 
       - name: Run tests (pytest)
         run: pytest

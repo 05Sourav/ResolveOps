@@ -4,24 +4,12 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select
 
 from app.db.models import ActionLog, Payment, Refund, Ticket
 from app.db.seed import seed_database
 from app.db.session import SessionLocal
 from app.main import app
-
-
-def _db_available() -> bool:
-    try:
-        with SessionLocal() as session:
-            session.execute(text("SELECT 1"))
-        return True
-    except Exception:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _db_available(), reason="Postgres not available")
 
 TICKETS_BY_ID = {
     t["id"]: t for t in json.loads(Path("evals/tickets_15.json").read_text(encoding="utf-8"))
