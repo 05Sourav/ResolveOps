@@ -142,3 +142,139 @@ def test_step_budget_limit_escalates_safely() -> None:
         assert result["final_action"] == "escalate"
         assert result["budget_exceeded"] is True
         assert len(db.scalars(select(Refund)).all()) == 1
+
+
+def test_failed_refund_is_not_reported_as_success(monkeypatch) -> None:
+    from app.agent import support_graph
+    from app.tools.schemas import RefundActionOut
+
+    def failing_refund(*args, **kwargs):
+        return RefundActionOut(ok=False, status="ineligible", error="Forced failure")
+
+    monkeypatch.setattr(support_graph, "refund_payment_op", failing_refund)
+    ticket_spec = TICKETS_15[0]  # T01: a duplicate that is normally refunded
+    customer_id = UUID(ticket_spec["customer_id"])
+
+    with SessionLocal() as db:
+        ticket = Ticket(
+            id=uuid4(),
+            customer_id=customer_id,
+            message=ticket_spec["message"],
+            status="open",
+        )
+        db.add(ticket)
+        db.commit()
+
+        graph = support_graph.build_support_graph(
+            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536), now=FIXED_NOW
+        )
+        result = graph.invoke(
+            {"ticket_id": ticket.id, "customer_id": customer_id, "message": ticket.message}
+        )
+
+        assert result["final_action"] == "escalate"
+        assert result["ticket_status"] == "escalated"
+        assert "refunded ₹" not in result["reply"]
+        assert "Forced failure" not in result["reply"]
+        assert "Refund missing" not in result["reply"]
+        assert "We could not confirm the action and a specialist will check." in result["reply"]
+        assert db.get(Ticket, ticket.id).status == "escalated"
+        esc_logs = db.scalars(
+            select(ActionLog).where(
+                ActionLog.ticket_id == ticket.id,
+                ActionLog.action_type == "escalate",
+            )
+        ).all()
+        assert len(esc_logs) == 1
+        assert esc_logs[0].status == "succeeded"
+
+
+def test_failed_cancel_is_not_reported_as_success(monkeypatch) -> None:
+    from app.agent import support_graph
+    from app.tools.schemas import CancelActionOut
+
+    def failing_cancel(*args, **kwargs):
+        return CancelActionOut(ok=False, status="failed", error="Forced cancel failure")
+
+    monkeypatch.setattr(support_graph, "cancel_subscription_op", failing_cancel)
+    ticket_spec = TICKETS_15[8]  # T09: explicit cancellation request
+    customer_id = UUID(ticket_spec["customer_id"])
+
+    with SessionLocal() as db:
+        ticket = Ticket(
+            id=uuid4(),
+            customer_id=customer_id,
+            message=ticket_spec["message"],
+            status="open",
+        )
+        db.add(ticket)
+        db.commit()
+
+        graph = support_graph.build_support_graph(
+            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536), now=FIXED_NOW
+        )
+        result = graph.invoke(
+            {"ticket_id": ticket.id, "customer_id": customer_id, "message": ticket.message}
+        )
+
+        assert result["final_action"] == "escalate"
+        assert result["ticket_status"] == "escalated"
+        assert "scheduled to cancel" not in result["reply"]
+        assert "Forced cancel failure" not in result["reply"]
+        assert "Cancellation missing" not in result["reply"]
+        assert "We could not confirm the action and a specialist will check." in result["reply"]
+        assert db.get(Ticket, ticket.id).status == "escalated"
+        esc_logs = db.scalars(
+            select(ActionLog).where(
+                ActionLog.ticket_id == ticket.id,
+                ActionLog.action_type == "escalate",
+            )
+        ).all()
+        assert len(esc_logs) == 1
+        assert esc_logs[0].status == "succeeded"
+
+
+def test_ok_true_without_db_write_escalates_and_logs(monkeypatch) -> None:
+    from app.agent import support_graph
+    from app.tools.schemas import RefundActionOut
+
+    def lying_refund(*args, **kwargs):
+        # Reports ok=True without writing anything to Postgres.
+        return RefundActionOut(ok=True, status="completed", refund_id=uuid4(), amount_paise=99900)
+
+    monkeypatch.setattr(support_graph, "refund_payment_op", lying_refund)
+    ticket_spec = TICKETS_15[0]  # T01
+    customer_id = UUID(ticket_spec["customer_id"])
+
+    with SessionLocal() as db:
+        ticket = Ticket(
+            id=uuid4(),
+            customer_id=customer_id,
+            message=ticket_spec["message"],
+            status="open",
+        )
+        db.add(ticket)
+        db.commit()
+
+        graph = support_graph.build_support_graph(
+            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536), now=FIXED_NOW
+        )
+        result = graph.invoke(
+            {"ticket_id": ticket.id, "customer_id": customer_id, "message": ticket.message}
+        )
+
+        assert result["verified"] is False
+        assert result["final_action"] == "escalate"
+        assert result["ticket_status"] == "escalated"
+        assert "refunded ₹" not in result["reply"]
+        assert "Refund missing" not in result["reply"]
+        assert "We could not confirm the action and a specialist will check." in result["reply"]
+        assert db.get(Ticket, ticket.id).status == "escalated"
+        esc_logs = db.scalars(
+            select(ActionLog).where(
+                ActionLog.ticket_id == ticket.id,
+                ActionLog.action_type == "escalate",
+            )
+        ).all()
+        assert len(esc_logs) == 1
+        assert esc_logs[0].status == "succeeded"

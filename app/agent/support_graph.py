@@ -3,7 +3,9 @@
 Architecture invariants:
 - `customer_id` comes strictly from the authenticated session, never ticket text/model.
 - Models only receive READ-ONLY context and policy chunks; they never hold write tools.
-- Only `execute_node` can invoke write tools, and only after `check_policy_node` approves.
+- Only `execute_node` can invoke action write tools (after `check_policy_node` approves).
+- If an `allow_execute` write fails (`ok=False`) or fails verification (`verified=False`),
+  the graph routes from `verify` to `escalate_failure`, which may call only `escalate_op`.
 - Enforces hard limits on steps, retries, latency, and tokens.
 """
 
@@ -408,26 +410,58 @@ def build_support_graph(
             "verification_note": "No mutation verification needed.",
         }
 
+    def escalate_failure_node(state: SupportState) -> dict:
+        """Handle failed or unverified allow_execute writes. Calls only escalate_op."""
+        ticket_id = state["ticket_id"]
+        customer_id = state["customer_id"]
+        exec_res = state.get("execution_result") or {}
+        internal_reason = (
+            state.get("verification_note")
+            or exec_res.get("error")
+            or f"Action failed with status {exec_res.get('status')!r}."
+        )
+        escalate_op(
+            db,
+            ticket_id=ticket_id,
+            customer_id=customer_id,
+            reason=str(internal_reason),
+            idempotency_key=f"escalate:{customer_id}:{ticket_id}",
+        )
+        return {"steps": state.get("steps", 0) + 1}
+
     def reply_node(state: SupportState) -> dict:
         gate = state["gate_decision"]
         citation = gate.policy_citation
         citations = [citation]
+        execution_ok = bool((state.get("execution_result") or {}).get("ok"))
+        verified = bool(state.get("verified", False))
+        failure_reply = f"We could not confirm the action and a specialist will check. [{citation}]"
 
         if gate.decision == "allow_execute" and gate.action == "refund_payment":
-            status = "resolved"
-            action = "refund_payment"
-            amount_inr = (gate.amount_paise or 0) / 100
-            reply = (
-                f"We verified the duplicate charge and refunded ₹{amount_inr:,.2f} "
-                f"(refund ID: {state.get('refund_id')}). [{citation}]"
-            )
+            if execution_ok and verified:
+                status = "resolved"
+                action = "refund_payment"
+                amount_inr = (gate.amount_paise or 0) / 100
+                reply = (
+                    f"We verified the duplicate charge and refunded ₹{amount_inr:,.2f} "
+                    f"(refund ID: {state.get('refund_id')}). [{citation}]"
+                )
+            else:
+                status = "escalated"
+                action = "escalate"
+                reply = failure_reply
         elif gate.decision == "allow_execute" and gate.action == "cancel_subscription":
-            status = "resolved"
-            action = "cancel_subscription"
-            reply = (
-                "Your subscription has been scheduled to cancel at the end of the current "
-                f"billing period. You will keep access until then. [{citation}]"
-            )
+            if execution_ok and verified:
+                status = "resolved"
+                action = "cancel_subscription"
+                reply = (
+                    "Your subscription has been scheduled to cancel at the end of the current "
+                    f"billing period. You will keep access until then. [{citation}]"
+                )
+            else:
+                status = "escalated"
+                action = "escalate"
+                reply = failure_reply
         elif gate.decision == "request_approval":
             status = "pending_approval"
             action = "request_approval"
@@ -481,6 +515,14 @@ def build_support_graph(
             return "execute"
         return "reply"
 
+    def _route_after_verify(state: SupportState) -> str:
+        gate = state["gate_decision"]
+        execution_ok = bool((state.get("execution_result") or {}).get("ok"))
+        verified = bool(state.get("verified", False))
+        if gate.decision == "allow_execute" and (not execution_ok or not verified):
+            return "escalate_failure"
+        return "reply"
+
     graph = StateGraph(SupportState)
     graph.add_node("intake", intake_node)
     graph.add_node("gather_context", gather_context_node)
@@ -488,6 +530,7 @@ def build_support_graph(
     graph.add_node("check_policy", check_policy_node)
     graph.add_node("execute", execute_node)
     graph.add_node("verify", verify_node)
+    graph.add_node("escalate_failure", escalate_failure_node)
     graph.add_node("reply", reply_node)
 
     graph.add_edge(START, "intake")
@@ -500,7 +543,12 @@ def build_support_graph(
         {"execute": "execute", "reply": "reply"},
     )
     graph.add_edge("execute", "verify")
-    graph.add_edge("verify", "reply")
+    graph.add_conditional_edges(
+        "verify",
+        _route_after_verify,
+        {"escalate_failure": "escalate_failure", "reply": "reply"},
+    )
+    graph.add_edge("escalate_failure", "reply")
     graph.add_edge("reply", END)
 
     return graph.compile()
