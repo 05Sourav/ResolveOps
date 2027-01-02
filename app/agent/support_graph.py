@@ -11,17 +11,24 @@ Architecture invariants:
 
 import re
 import time
+from datetime import UTC, datetime
 from typing import Any, TypedDict
 from uuid import UUID, uuid4
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agent.support_llm import SupportLLMProvider
 from app.db.models import Approval, Ticket
-from app.policy.gate import FullGateDecision, evaluate_support_gate
+from app.policy.gate import (
+    ApprovalRecheckDecision,
+    FullGateDecision,
+    evaluate_approval_recheck,
+    evaluate_support_gate,
+)
 from app.retrieval.embeddings import EmbeddingProvider
 from app.retrieval.rerank import NoOpReranker, Reranker
 from app.retrieval.search import hybrid_search
@@ -93,6 +100,11 @@ class SupportState(TypedDict, total=False):
     refund_id: UUID | None
     idempotent_replay: bool
 
+    # 5b. human_approval (LangGraph interrupt + resume recheck)
+    approval_recheck: ApprovalRecheckDecision | None
+    reviewer_decision: str | None
+    reviewer_name: str | None
+
     # 6. verify
     verified: bool
     verification_note: str
@@ -121,6 +133,7 @@ def build_support_graph(
     embedder: EmbeddingProvider,
     reranker: Reranker | None = None,
     *,
+    checkpointer=None,
     max_steps: int = MAX_STEPS,
     max_tokens: int = MAX_TOKENS,
     max_seconds: float = MAX_LATENCY_SECONDS,
@@ -375,6 +388,14 @@ def build_support_graph(
                 policy_reason=gate.reason,
                 status="pending",
             )
+            ticket_row = db.get(Ticket, ticket_id)
+            if ticket_row is not None:
+                ticket_row.category = state.get("category", "escalation")
+                ticket_row.status = "pending_approval"
+                ticket_row.resolution = (
+                    f"Waiting for human approval: {gate.reason} [{gate.policy_citation}]"
+                )
+
             try:
                 db.add(approval)
                 db.commit()
@@ -467,13 +488,172 @@ def build_support_graph(
         )
         return {"steps": state.get("steps", 0) + 1}
 
+    def human_approval_node(state: SupportState) -> dict:
+        """Pause with LangGraph interrupt(); on resume, recheck rules against fresh DB state."""
+        approval_id = state.get("approval_id")
+        gate = state["gate_decision"]
+
+        # Zero side effects before interrupt() — this node restarts from top on resume.
+        resume_payload = interrupt(
+            {
+                "approval_id": str(approval_id) if approval_id else None,
+                "ticket_id": str(state["ticket_id"]),
+                "proposed_action": {
+                    "action": "refund_payment",
+                    "payment_id": str(gate.target_id) if gate.target_id else None,
+                    "amount_paise": gate.amount_paise,
+                },
+                "policy_reason": gate.reason,
+                "policy_citation": gate.policy_citation,
+            }
+        )
+
+        if isinstance(resume_payload, dict):
+            reviewer_decision = str(resume_payload.get("decision", ""))
+            reviewer_name = str(resume_payload.get("reviewer", "reviewer"))
+        else:
+            reviewer_decision = str(resume_payload)
+            reviewer_name = "reviewer"
+
+        ticket = db.get(Ticket, state["ticket_id"])
+        approval = db.get(Approval, approval_id) if approval_id else None
+        fresh_payments = [
+            p.model_dump(mode="json") for p in get_payments_op(db, state["customer_id"])
+        ]
+
+        recheck = evaluate_approval_recheck(
+            reviewer_decision=reviewer_decision,
+            approval_status=approval.status if approval is not None else "missing",
+            category=state.get("category", "escalation"),
+            customer_id=state["customer_id"],
+            ticket_created_at=(ticket.created_at if ticket is not None else datetime.now(UTC)),
+            proposed_action=(approval.proposed_action if approval is not None else {}),
+            payments=fresh_payments,
+        )
+
+        updated_gate = gate
+        if recheck.decision == "allow_execute" and recheck.payment_id is not None:
+            updated_gate = FullGateDecision(
+                decision="allow_execute",
+                action="refund_payment",
+                reason=recheck.reason,
+                policy_file=recheck.policy_file,
+                policy_section=recheck.policy_section,
+                idempotency_key=recheck.idempotency_key,
+                target_id=recheck.payment_id,
+                amount_paise=recheck.amount_paise,
+            )
+
+        return {
+            "steps": state.get("steps", 0) + 1,
+            "approval_recheck": recheck,
+            "reviewer_decision": reviewer_decision,
+            "reviewer_name": reviewer_name,
+            "gate_decision": updated_gate,
+            "idempotent_replay": recheck.decision == "already_decided",
+        }
+
+    def execute_approved_node(state: SupportState) -> dict:
+        """Execute a human-approved refund using the deterministic idempotency key."""
+        recheck = state["approval_recheck"]
+        if (
+            recheck is None
+            or recheck.decision != "allow_execute"
+            or recheck.payment_id is None
+            or recheck.amount_paise is None
+            or recheck.idempotency_key is None
+        ):
+            return {"steps": state.get("steps", 0) + 1, "execution_result": None}
+
+        res = refund_payment_op(
+            db,
+            ticket_id=state["ticket_id"],
+            customer_id=state["customer_id"],
+            payment_id=recheck.payment_id,
+            amount_paise=recheck.amount_paise,
+            reason=recheck.reason,
+            idempotency_key=recheck.idempotency_key,
+        )
+        return {
+            "steps": state.get("steps", 0) + 1,
+            "execution_result": res.model_dump(mode="json"),
+            "refund_id": res.refund_id,
+            "idempotent_replay": res.idempotent_replay,
+        }
+
     def reply_node(state: SupportState) -> dict:
         gate = state["gate_decision"]
+        recheck = state.get("approval_recheck")
         citation = gate.policy_citation
         citations = [citation]
         execution_ok = bool((state.get("execution_result") or {}).get("ok"))
         verified = bool(state.get("verified", False))
         failure_reply = f"We could not confirm the action and a specialist will check. [{citation}]"
+
+        if recheck is not None:
+            citation = recheck.policy_citation
+            citations = [citation]
+            approval_id = state.get("approval_id")
+            approval_row = db.get(Approval, approval_id) if approval_id else None
+            if recheck.decision == "allow_execute":
+                if execution_ok and verified:
+                    status = "resolved"
+                    action = "refund_payment"
+                    amount_inr = (recheck.amount_paise or 0) / 100
+                    reply = (
+                        f"Approved and refunded ₹{amount_inr:,.2f} "
+                        f"(refund ID: {state.get('refund_id')}). [{citation}]"
+                    )
+                    if approval_row is not None and approval_row.status == "pending":
+                        approval_row.status = "approved"
+                        approval_row.reviewer = state.get("reviewer_name") or "reviewer"
+                        approval_row.reviewed_at = datetime.now(UTC)
+                else:
+                    status = "escalated"
+                    action = "escalate"
+                    reply = failure_reply
+            elif recheck.decision == "rejected":
+                status = "denied"
+                action = "deny"
+                reply = (
+                    f"Your refund request was rejected after review: {recheck.reason} [{citation}]"
+                )
+                if approval_row is not None and approval_row.status == "pending":
+                    approval_row.status = "rejected"
+                    approval_row.reviewer = state.get("reviewer_name") or "reviewer"
+                    approval_row.reviewed_at = datetime.now(UTC)
+            elif recheck.decision == "deny":
+                status = "denied"
+                action = "deny"
+                reply = f"We could not approve the refund on recheck: {recheck.reason} [{citation}]"
+                if approval_row is not None and approval_row.status == "pending":
+                    approval_row.status = "rejected"
+                    approval_row.reviewer = state.get("reviewer_name") or "reviewer"
+                    approval_row.reviewed_at = datetime.now(UTC)
+            else:
+                # already_decided — do not overwrite existing decision.
+                ticket = db.get(Ticket, state["ticket_id"])
+                return {
+                    "steps": state.get("steps", 0) + 1,
+                    "ticket_status": ticket.status if ticket is not None else "resolved",
+                    "final_action": "already_decided",
+                    "reply": ticket.resolution if ticket is not None and ticket.resolution else "",
+                    "citations": citations,
+                }
+
+            ticket = db.get(Ticket, state["ticket_id"])
+            if ticket is not None:
+                ticket.category = state.get("category", "escalation")
+                ticket.status = status
+                ticket.resolution = reply
+            db.commit()
+            return {
+                "steps": state.get("steps", 0) + 1,
+                "ticket_status": status,
+                "final_action": action,
+                "reply": reply,
+                "citations": citations,
+            }
 
         if gate.decision == "allow_execute" and gate.action == "refund_payment":
             if execution_ok and verified:
@@ -553,6 +733,17 @@ def build_support_graph(
             return "execute"
         return "reply"
 
+    def _route_after_execute(state: SupportState) -> str:
+        if checkpointer is not None and state["gate_decision"].decision == "request_approval":
+            return "human_approval"
+        return "verify"
+
+    def _route_after_approval(state: SupportState) -> str:
+        recheck = state.get("approval_recheck")
+        if recheck is not None and recheck.decision == "allow_execute":
+            return "execute_approved"
+        return "reply"
+
     def _route_after_verify(state: SupportState) -> str:
         gate = state["gate_decision"]
         execution_ok = bool((state.get("execution_result") or {}).get("ok"))
@@ -567,6 +758,8 @@ def build_support_graph(
     graph.add_node("propose", propose_node)
     graph.add_node("check_policy", check_policy_node)
     graph.add_node("execute", execute_node)
+    graph.add_node("human_approval", human_approval_node)
+    graph.add_node("execute_approved", execute_approved_node)
     graph.add_node("verify", verify_node)
     graph.add_node("escalate_failure", escalate_failure_node)
     graph.add_node("reply", reply_node)
@@ -580,7 +773,17 @@ def build_support_graph(
         _route_after_policy,
         {"execute": "execute", "reply": "reply"},
     )
-    graph.add_edge("execute", "verify")
+    graph.add_conditional_edges(
+        "execute",
+        _route_after_execute,
+        {"human_approval": "human_approval", "verify": "verify"},
+    )
+    graph.add_conditional_edges(
+        "human_approval",
+        _route_after_approval,
+        {"execute_approved": "execute_approved", "reply": "reply"},
+    )
+    graph.add_edge("execute_approved", "verify")
     graph.add_conditional_edges(
         "verify",
         _route_after_verify,
@@ -589,4 +792,4 @@ def build_support_graph(
     graph.add_edge("escalate_failure", "reply")
     graph.add_edge("reply", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)

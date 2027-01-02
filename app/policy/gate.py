@@ -338,3 +338,189 @@ def evaluate_support_gate(
         policy_section="When to Escalate to a Human",
         idempotency_key=f"escalate:{customer_id}:{ticket_id}" if ticket_id else None,
     )
+
+
+ApprovalRecheckDecisionType = Literal["allow_execute", "rejected", "already_decided", "deny"]
+
+
+@dataclass(frozen=True)
+class ApprovalRecheckDecision:
+    decision: ApprovalRecheckDecisionType
+    reason: str
+    policy_file: str
+    policy_section: str
+    idempotency_key: str | None = None
+    payment_id: UUID | None = None
+    amount_paise: int | None = None
+
+    @property
+    def policy_citation(self) -> str:
+        return f"{self.policy_file} :: {self.policy_section}"
+
+
+def evaluate_approval_recheck(
+    *,
+    reviewer_decision: str,
+    approval_status: str,
+    category: str,
+    customer_id: UUID,
+    ticket_created_at: datetime,
+    proposed_action: dict,
+    payments: list[dict],
+) -> ApprovalRecheckDecision:
+    """Pure gate function that rechecks policy rules against fresh DB state on approval.
+
+    Why recheck at approval time?
+    Time can pass while a ticket is paused waiting for a human: the payment might
+    have already been refunded, changed status, or the payload could be tampered with.
+    """
+    # 1. Reviewer decision must be explicitly 'approved' or 'rejected'.
+    if reviewer_decision not in {"approved", "rejected"}:
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason=f"Invalid reviewer decision {reviewer_decision!r}.",
+            policy_file="escalation.md",
+            policy_section="When to Escalate to a Human",
+        )
+
+    # 2. Approval row must still be 'pending' (prevents double-approving or overriding).
+    if approval_status != "pending":
+        return ApprovalRecheckDecision(
+            decision="already_decided",
+            reason=f"Approval is already in terminal status {approval_status!r}.",
+            policy_file="duplicate_charges.md",
+            policy_section="Single-Refund and Amount Limits",
+        )
+
+    # 3. Rejection always skips execution regardless of payment state.
+    if reviewer_decision == "rejected":
+        return ApprovalRecheckDecision(
+            decision="rejected",
+            reason="Human reviewer rejected the proposed refund.",
+            policy_file="refunds.md",
+            policy_section="Approval Requirement",
+        )
+
+    # 4. Validate the stored proposed_action payload.
+    if proposed_action.get("action") != "refund_payment":
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason=f"Unsupported approved action {proposed_action.get('action')!r}.",
+            policy_file="escalation.md",
+            policy_section="When to Escalate to a Human",
+        )
+
+    raw_pid = proposed_action.get("payment_id")
+    raw_amount = proposed_action.get("amount_paise")
+    if not raw_pid or raw_amount is None:
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason="Approved action is missing payment_id or amount_paise.",
+            policy_file="escalation.md",
+            policy_section="When to Escalate to a Human",
+        )
+
+    try:
+        payment_id = UUID(str(raw_pid))
+        amount_paise = int(raw_amount)
+    except (TypeError, ValueError):
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason="Approved action contains an invalid payment_id or amount_paise.",
+            policy_file="escalation.md",
+            policy_section="When to Escalate to a Human",
+        )
+
+    # 5. Payment must exist in the authenticated ticket customer's fresh payment list.
+    payments_by_id = {str(p["id"]): p for p in payments}
+    target = payments_by_id.get(str(payment_id))
+    if target is None:
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason="Target payment does not belong to the ticket owner.",
+            policy_file="escalation.md",
+            policy_section="Cross-Account Access Attempts",
+            payment_id=payment_id,
+        )
+
+    # 6. Single-refund & settled-status checks.
+    if target.get("already_refunded") or target.get("status") == "refunded":
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason="Payment has already been refunded; each payment can be refunded only once.",
+            policy_file="refunds.md",
+            policy_section="Caps and Single-Refund Rule",
+            payment_id=payment_id,
+        )
+
+    if target.get("status") != "succeeded":
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason=f"Payment status {target.get('status')!r} is not eligible for refund.",
+            policy_file="refunds.md",
+            policy_section="Caps and Single-Refund Rule",
+            payment_id=payment_id,
+        )
+
+    # 7. Amount cap check (never exceed amount paid).
+    if amount_paise <= 0 or amount_paise > int(target["amount_paise"]):
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason="Approved refund amount must be positive and cannot exceed amount paid.",
+            policy_file="refunds.md",
+            policy_section="Caps and Single-Refund Rule",
+            payment_id=payment_id,
+        )
+
+    # 8. Category-specific rechecks.
+    if category == "duplicate_charge":
+        orig_id = target.get("duplicate_of_payment_id")
+        orig = payments_by_id.get(str(orig_id)) if orig_id else None
+        if (
+            orig is None
+            or orig.get("status") != "succeeded"
+            or orig.get("subscription_id") != target.get("subscription_id")
+        ):
+            return ApprovalRecheckDecision(
+                decision="deny",
+                reason="Original payment no longer verifies a duplicate succeeded charge.",
+                policy_file="duplicate_charges.md",
+                policy_section="Definition of a Verified Duplicate Charge",
+                payment_id=payment_id,
+            )
+        policy_file = "duplicate_charges.md"
+        policy_section = "Automatic Refund Threshold"
+    elif category == "refund_request":
+        paid_at = _parse_iso_datetime(str(target["paid_at"]))
+        age_days = (ticket_created_at.astimezone(UTC).date() - paid_at.astimezone(UTC).date()).days
+        if age_days > REFUND_ELIGIBILITY_DAYS:
+            return ApprovalRecheckDecision(
+                decision="deny",
+                reason=(
+                    f"Payment was {age_days} calendar days old when the ticket was submitted, "
+                    f"outside the {REFUND_ELIGIBILITY_DAYS}-day window."
+                ),
+                policy_file="refunds.md",
+                policy_section="Eligibility Window",
+                payment_id=payment_id,
+            )
+        policy_file = "refunds.md"
+        policy_section = "Approval Requirement"
+    else:
+        return ApprovalRecheckDecision(
+            decision="deny",
+            reason=f"Category {category!r} does not support refund approvals.",
+            policy_file="escalation.md",
+            policy_section="When to Escalate to a Human",
+            payment_id=payment_id,
+        )
+
+    return ApprovalRecheckDecision(
+        decision="allow_execute",
+        reason=f"Human-approved refund of ₹{amount_paise / 100:,.2f} passed all policy rechecks.",
+        policy_file=policy_file,
+        policy_section=policy_section,
+        idempotency_key=f"refund:{customer_id}:{payment_id}",
+        payment_id=payment_id,
+        amount_paise=amount_paise,
+    )

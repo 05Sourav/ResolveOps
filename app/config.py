@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     embedding_provider: Literal["mock", "gemini"] = "mock"
     gemini_embedding_model: str = "gemini-embedding-2"
     embedding_dimensions: int = 1536
+    reviewer_api_token: str | None = None
 
 
 @lru_cache
