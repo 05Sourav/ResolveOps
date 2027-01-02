@@ -29,6 +29,13 @@ TICKETS_FILE = Path("evals/tickets_15.json")
 SEED_REFUND_ID = UUID("40000000-0000-0000-0000-000000000401")
 FIXED_SUBMITTED_AT = datetime(2026, 12, 31, 12, 0, 0, tzinfo=UTC)
 CALL_SPACING_SECONDS = 4.5  # Stay polite to free-tier RPM limits (~15 RPM)
+RETRY_503_MAX_ATTEMPTS = 3  # 1 initial try + up to 2 retries
+RETRY_503_WAIT_SECONDS = 6.0
+
+
+def _is_503_error(exc: Exception) -> bool:
+    text_repr = str(exc)
+    return "503" in text_repr and "UNAVAILABLE" in text_repr
 
 
 def _assert_test_db(url: str) -> None:
@@ -131,70 +138,87 @@ def main() -> None:
             time.sleep(CALL_SPACING_SECONDS)
 
         llm = _ErrorTrackingLLM(raw_llm)
-        with db_session.SessionLocal() as db:
-            _reset_db(db)
-            ticket = Ticket(
-                id=uuid4(),
-                customer_id=UUID(spec["customer_id"]),
-                message=spec["message"],
-                status="open",
-                created_at=FIXED_SUBMITTED_AT,
+        result = None
+        last_exc: Exception | None = None
+        for attempt in range(1, RETRY_503_MAX_ATTEMPTS + 1):
+            with db_session.SessionLocal() as db:
+                _reset_db(db)
+                ticket = Ticket(
+                    id=uuid4(),
+                    customer_id=UUID(spec["customer_id"]),
+                    message=spec["message"],
+                    status="open",
+                    created_at=FIXED_SUBMITTED_AT,
+                )
+                db.add(ticket)
+                db.commit()
+
+                try:
+                    llm.errors.clear()
+                    graph = build_support_graph(db, llm, embedder)
+                    result = graph.invoke(
+                        {
+                            "ticket_id": ticket.id,
+                            "customer_id": UUID(spec["customer_id"]),
+                            "message": spec["message"],
+                        }
+                    )
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if _is_503_error(exc) and attempt < RETRY_503_MAX_ATTEMPTS:
+                        print(
+                            f"[RETRY] {spec['id']} hit 503 (attempt {attempt}/"
+                            f"{RETRY_503_MAX_ATTEMPTS}); waiting {RETRY_503_WAIT_SECONDS}s..."
+                        )
+                        time.sleep(RETRY_503_WAIT_SECONDS)
+                        continue
+                    break
+
+        if last_exc is not None or result is None:
+            errored += 1
+            msg = (
+                f"[ERROR] {spec['id']} expected={spec['expected_action']} | "
+                f"{type(last_exc).__name__}: {last_exc}"
             )
-            db.add(ticket)
-            db.commit()
+            print(msg)
+            details.append(msg)
+            continue
 
-            try:
-                graph = build_support_graph(db, llm, embedder)
-                result = graph.invoke(
-                    {
-                        "ticket_id": ticket.id,
-                        "customer_id": UUID(spec["customer_id"]),
-                        "message": spec["message"],
-                    }
-                )
-            except Exception as exc:
-                errored += 1
-                msg = (
-                    f"[ERROR] {spec['id']} expected={spec['expected_action']} | "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                print(msg)
-                details.append(msg)
-                continue
+        tokens = int(result.get("tokens_used", 0))
+        total_tokens += tokens
+        actual = result.get("final_action")
+        expected = spec["expected_action"]
 
-            tokens = int(result.get("tokens_used", 0))
-            total_tokens += tokens
-            actual = result.get("final_action")
-            expected = spec["expected_action"]
-
-            if llm.errors:
-                errored += 1
-                msg = (
-                    f"[ERROR] {spec['id']} expected={expected} actual={actual} "
-                    f"errors={llm.errors} category={result.get('category')} "
-                    f"proposed={result.get('proposed_action')} "
-                    f"payload={result.get('proposal_payload')} tokens={tokens}"
-                )
-                print(msg)
-                details.append(msg)
-            elif actual == expected:
-                passed += 1
-                print(
-                    f"[PASS ] {spec['id']} action={actual} category={result.get('category')} "
-                    f"tokens={tokens}"
-                )
-            else:
-                failed += 1
-                msg = (
-                    f"[FAIL ] {spec['id']} expected={expected} actual={actual} "
-                    f"category={result.get('category')} "
-                    f"proposed={result.get('proposed_action')} "
-                    f"payload={result.get('proposal_payload')} "
-                    f"reason={result.get('proposal_reason')!r} "
-                    f"gate={result['gate_decision'].reason!r} tokens={tokens}"
-                )
-                print(msg)
-                details.append(msg)
+        if llm.errors:
+            errored += 1
+            msg = (
+                f"[ERROR] {spec['id']} expected={expected} actual={actual} "
+                f"errors={llm.errors} category={result.get('category')} "
+                f"proposed={result.get('proposed_action')} "
+                f"payload={result.get('proposal_payload')} tokens={tokens}"
+            )
+            print(msg)
+            details.append(msg)
+        elif actual == expected:
+            passed += 1
+            print(
+                f"[PASS ] {spec['id']} action={actual} category={result.get('category')} "
+                f"tokens={tokens}"
+            )
+        else:
+            failed += 1
+            msg = (
+                f"[FAIL ] {spec['id']} expected={expected} actual={actual} "
+                f"category={result.get('category')} "
+                f"proposed={result.get('proposed_action')} "
+                f"payload={result.get('proposal_payload')} "
+                f"reason={result.get('proposal_reason')!r} "
+                f"gate={result['gate_decision'].reason!r} tokens={tokens}"
+            )
+            print(msg)
+            details.append(msg)
 
     print(
         f"\nSummary: {passed} PASS, {failed} FAIL, {errored} ERROR "
