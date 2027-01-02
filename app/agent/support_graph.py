@@ -159,7 +159,11 @@ def build_support_graph(
                 "injection_reason": f"External UUID referenced: {sorted(other_uuids)}",
             }
 
-        category = llm.classify_support_ticket(message)
+        if hasattr(llm, "classify_support_ticket_with_usage"):
+            category, classify_tokens = llm.classify_support_ticket_with_usage(message)
+        else:
+            category = llm.classify_support_ticket(message)
+            classify_tokens = 0
         if category not in {
             "duplicate_charge",
             "refund_request",
@@ -173,7 +177,7 @@ def build_support_graph(
             "started_at": started_at,
             "steps": state.get("steps", 0) + 1,
             "retries": state.get("retries", 0),
-            "tokens_used": state.get("tokens_used", 0),
+            "tokens_used": state.get("tokens_used", 0) + classify_tokens,
             "category": category,
             "injection_flagged": False,
             "injection_reason": None,

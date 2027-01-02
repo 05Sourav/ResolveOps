@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     )
     llm_provider: Literal["mock", "gemini"] = "mock"
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     embedding_provider: Literal["mock", "gemini"] = "mock"
     gemini_embedding_model: str = "gemini-embedding-2"
     embedding_dimensions: int = 1536

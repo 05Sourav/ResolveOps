@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
 from app.agent.support_graph import build_support_graph
-from app.agent.support_llm import MockSupportLLM
+from app.agent.support_llm import get_support_llm_provider
 from app.api.schemas import CreateTicketRequest, CreateTicketResponse
 from app.config import Settings, get_settings
 from app.db.models import Customer, Ticket
@@ -52,7 +52,7 @@ def create_ticket(
     db.add(ticket)
     db.commit()
 
-    llm = MockSupportLLM()
+    llm = get_support_llm_provider(settings)
     embedder = get_embedding_provider(settings)
     graph = build_support_graph(db, llm, embedder)
     result = graph.invoke(
