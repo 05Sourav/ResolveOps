@@ -109,6 +109,17 @@ def refund_payment(
             error="Payment does not belong to authenticated customer.",
         )
 
+    existing_refund = db.scalar(select(Refund).where(Refund.payment_id == payment_id))
+    if existing_refund is not None:
+        return RefundResult(
+            ok=True,
+            status="already_refunded",
+            refund_id=existing_refund.id,
+            amount_paise=existing_refund.amount_paise,
+            idempotent_replay=True,
+            error=None,
+        )
+
     if payment.status != "succeeded":
         return RefundResult(
             ok=False,
@@ -127,17 +138,6 @@ def refund_payment(
             amount_paise=None,
             idempotent_replay=False,
             error="Refund amount must be positive and cannot exceed amount paid.",
-        )
-
-    existing_refund = db.scalar(select(Refund).where(Refund.payment_id == payment_id))
-    if existing_refund is not None:
-        return RefundResult(
-            ok=True,
-            status="already_refunded",
-            refund_id=existing_refund.id,
-            amount_paise=existing_refund.amount_paise,
-            idempotent_replay=True,
-            error=None,
         )
 
     refund = Refund(

@@ -3,12 +3,13 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
-from app.agent.graph import build_graph
-from app.agent.llm import get_llm_provider
+from app.agent.support_graph import build_support_graph
+from app.agent.support_llm import MockSupportLLM
 from app.api.schemas import CreateTicketRequest, CreateTicketResponse
 from app.config import Settings, get_settings
 from app.db.models import Customer, Ticket
 from app.db.session import get_db
+from app.retrieval.embeddings import get_embedding_provider
 
 router = APIRouter()
 
@@ -41,7 +42,7 @@ def create_ticket(
     db: Session = Depends(get_db),  # noqa: B008
     settings: Settings = Depends(get_settings),  # noqa: B008
 ) -> CreateTicketResponse:
-    """Persist a support ticket and run the Phase 2 duplicate-charge agent graph."""
+    """Persist a support ticket and run the full Phase 3 support agent graph."""
     ticket = Ticket(
         id=uuid4(),
         customer_id=customer_id,
@@ -51,8 +52,9 @@ def create_ticket(
     db.add(ticket)
     db.commit()
 
-    llm = get_llm_provider(settings.llm_provider)
-    graph = build_graph(db, llm)
+    llm = MockSupportLLM()
+    embedder = get_embedding_provider(settings)
+    graph = build_support_graph(db, llm, embedder)
     result = graph.invoke(
         {
             "ticket_id": ticket.id,

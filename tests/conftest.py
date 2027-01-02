@@ -1,3 +1,4 @@
+import os
 from collections.abc import Generator
 from urllib.parse import urlparse
 
@@ -21,9 +22,23 @@ def _assert_test_database_url(url: str) -> None:
         )
 
 
+@pytest.fixture(autouse=True)
+def force_mock_embeddings(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Always use mock embeddings in tests, regardless of local .env settings."""
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def configure_test_database() -> Generator[None, None, None]:
     """Bind SQLAlchemy, FastAPI get_db, and Alembic strictly to TEST_DATABASE_URL."""
+    os.environ["EMBEDDING_PROVIDER"] = "mock"
+    get_settings.cache_clear()
     settings = get_settings()
     test_url = settings.test_database_url
     _assert_test_database_url(test_url)

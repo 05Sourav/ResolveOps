@@ -15,6 +15,8 @@ from typing import Any, TypedDict
 from uuid import UUID, uuid4
 
 from langgraph.graph import END, START, StateGraph
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agent.support_llm import SupportLLMProvider
@@ -89,6 +91,7 @@ class SupportState(TypedDict, total=False):
     execution_result: dict[str, Any] | None
     approval_id: UUID | None
     refund_id: UUID | None
+    idempotent_replay: bool
 
     # 6. verify
     verified: bool
@@ -295,6 +298,8 @@ def build_support_graph(
             )
             return {"steps": state.get("steps", 0) + 1, "gate_decision": decision}
 
+        ticket = db.get(Ticket, state["ticket_id"])
+        submitted_at = now or (ticket.created_at if ticket is not None else None)
         decision = evaluate_support_gate(
             category=state.get("category", "escalation"),
             customer_id=state["customer_id"],
@@ -304,7 +309,7 @@ def build_support_graph(
             payments=state.get("payments", []),
             subscriptions=state.get("subscriptions", []),
             ticket_id=state["ticket_id"],
-            now=now,
+            now=submitted_at,
         )
         return {"steps": state.get("steps", 0) + 1, "gate_decision": decision}
 
@@ -327,6 +332,7 @@ def build_support_graph(
                 "steps": state.get("steps", 0) + 1,
                 "execution_result": res.model_dump(mode="json"),
                 "refund_id": res.refund_id,
+                "idempotent_replay": res.idempotent_replay,
             }
 
         if gate.decision == "allow_execute" and gate.action == "cancel_subscription":
@@ -341,9 +347,19 @@ def build_support_graph(
             return {
                 "steps": state.get("steps", 0) + 1,
                 "execution_result": res.model_dump(mode="json"),
+                "idempotent_replay": res.idempotent_replay,
             }
 
         if gate.decision == "request_approval":
+            existing = db.scalar(select(Approval).where(Approval.ticket_id == ticket_id))
+            if existing is not None:
+                return {
+                    "steps": state.get("steps", 0) + 1,
+                    "approval_id": existing.id,
+                    "idempotent_replay": True,
+                    "execution_result": {"ok": True, "status": "pending_approval"},
+                }
+
             approval = Approval(
                 id=uuid4(),
                 ticket_id=ticket_id,
@@ -355,11 +371,24 @@ def build_support_graph(
                 policy_reason=gate.reason,
                 status="pending",
             )
-            db.add(approval)
-            db.commit()
+            try:
+                db.add(approval)
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                existing = db.scalar(select(Approval).where(Approval.ticket_id == ticket_id))
+                if existing is not None:
+                    return {
+                        "steps": state.get("steps", 0) + 1,
+                        "approval_id": existing.id,
+                        "idempotent_replay": True,
+                        "execution_result": {"ok": True, "status": "pending_approval"},
+                    }
+                raise
             return {
                 "steps": state.get("steps", 0) + 1,
                 "approval_id": approval.id,
+                "idempotent_replay": False,
                 "execution_result": {"ok": True, "status": "pending_approval"},
             }
 
@@ -374,9 +403,14 @@ def build_support_graph(
             return {
                 "steps": state.get("steps", 0) + 1,
                 "execution_result": res.model_dump(mode="json"),
+                "idempotent_replay": res.idempotent_replay,
             }
 
-        return {"steps": state.get("steps", 0) + 1, "execution_result": None}
+        return {
+            "steps": state.get("steps", 0) + 1,
+            "execution_result": None,
+            "idempotent_replay": False,
+        }
 
     def verify_node(state: SupportState) -> dict:
         gate = state["gate_decision"]

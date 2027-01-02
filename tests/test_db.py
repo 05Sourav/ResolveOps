@@ -4,7 +4,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.db.models import ActionLog, Customer, Payment, Refund, Subscription, Ticket
+from app.db.models import ActionLog, Approval, Customer, Payment, Refund, Subscription, Ticket
 from app.db.seed import seed_database
 from app.db.session import SessionLocal
 
@@ -113,6 +113,41 @@ def test_action_log_idempotency_key_unique_constraint() -> None:
                 idempotency_key=key,
                 request_payload={"amount_paise": 99900},
                 status="succeeded",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.flush()
+        session.rollback()
+
+
+def test_approval_unique_per_ticket_constraint() -> None:
+    with SessionLocal() as session:
+        customer = Customer(id=uuid4(), email=f"{uuid4()}@example.com", name="Approval User")
+        session.add(customer)
+        session.flush()
+
+        ticket = Ticket(id=uuid4(), customer_id=customer.id, message="needs approval")
+        session.add(ticket)
+        session.flush()
+
+        session.add(
+            Approval(
+                id=uuid4(),
+                ticket_id=ticket.id,
+                proposed_action={"action": "refund_payment"},
+                policy_reason="first approval",
+                status="pending",
+            )
+        )
+        session.flush()
+
+        session.add(
+            Approval(
+                id=uuid4(),
+                ticket_id=ticket.id,
+                proposed_action={"action": "refund_payment"},
+                policy_reason="duplicate approval attempt",
+                status="pending",
             )
         )
         with pytest.raises(IntegrityError):

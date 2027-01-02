@@ -171,6 +171,7 @@ class Ticket(Base):
 class Approval(Base):
     __tablename__ = "approvals"
     __table_args__ = (
+        UniqueConstraint("ticket_id", name="uq_approvals_ticket_id"),
         CheckConstraint(
             "status IN ('pending', 'approved', 'rejected')",
             name="ck_approvals_status",

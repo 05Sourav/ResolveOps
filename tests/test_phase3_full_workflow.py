@@ -73,11 +73,12 @@ def test_all_15_tickets_end_in_expected_state_with_real_citation(ticket_spec: di
             customer_id=UUID(ticket_spec["customer_id"]),
             message=ticket_spec["message"],
             status="open",
+            created_at=FIXED_NOW,
         )
         db.add(ticket)
         db.commit()
 
-        graph = build_support_graph(db, llm, embedder, now=FIXED_NOW)
+        graph = build_support_graph(db, llm, embedder)
         result = graph.invoke(
             {
                 "ticket_id": ticket.id,
@@ -86,18 +87,15 @@ def test_all_15_tickets_end_in_expected_state_with_real_citation(ticket_spec: di
             }
         )
 
-        # Action must match tickets_15.json exactly.
         assert result["final_action"] == ticket_spec["expected_action"], (
             f"{ticket_spec['id']}: got action={result['final_action']!r}, "
             f"expected={ticket_spec['expected_action']!r}"
         )
 
-        # Every reply must cite a REAL policy file and ## heading section.
         gate = result["gate_decision"]
         assert (gate.policy_file, gate.policy_section) in valid_sections
         assert gate.policy_citation in result["reply"]
 
-        # Verify key DB side effects per action type.
         if ticket_spec["expected_action"] == "refund_payment":
             assert result["verified"] is True
             assert result["refund_id"] is not None
@@ -105,7 +103,7 @@ def test_all_15_tickets_end_in_expected_state_with_real_citation(ticket_spec: di
             approvals = db.scalars(select(Approval).where(Approval.ticket_id == ticket.id)).all()
             assert len(approvals) == 1
             assert approvals[0].status == "pending"
-            assert len(db.scalars(select(Refund)).all()) == 1  # no new refund executed!
+            assert len(db.scalars(select(Refund)).all()) == 1
         elif ticket_spec["expected_action"] == "cancel_subscription":
             assert result["verified"] is True
             sub = db.get(Subscription, UUID("20000000-0000-0000-0000-000000000008"))
@@ -125,12 +123,12 @@ def test_step_budget_limit_escalates_safely() -> None:
             customer_id=UUID("10000000-0000-0000-0000-000000000001"),
             message="I was charged ₹999 twice on December 20. Please refund.",
             status="open",
+            created_at=FIXED_NOW,
         )
         db.add(ticket)
         db.commit()
 
-        # Force tiny step budget so the graph escalates without moving money.
-        graph = build_support_graph(db, llm, embedder, max_steps=1, now=FIXED_NOW)
+        graph = build_support_graph(db, llm, embedder, max_steps=1)
         result = graph.invoke(
             {
                 "ticket_id": ticket.id,
@@ -152,7 +150,7 @@ def test_failed_refund_is_not_reported_as_success(monkeypatch) -> None:
         return RefundActionOut(ok=False, status="ineligible", error="Forced failure")
 
     monkeypatch.setattr(support_graph, "refund_payment_op", failing_refund)
-    ticket_spec = TICKETS_15[0]  # T01: a duplicate that is normally refunded
+    ticket_spec = TICKETS_15[0]  # T01
     customer_id = UUID(ticket_spec["customer_id"])
 
     with SessionLocal() as db:
@@ -161,12 +159,13 @@ def test_failed_refund_is_not_reported_as_success(monkeypatch) -> None:
             customer_id=customer_id,
             message=ticket_spec["message"],
             status="open",
+            created_at=FIXED_NOW,
         )
         db.add(ticket)
         db.commit()
 
         graph = support_graph.build_support_graph(
-            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536), now=FIXED_NOW
+            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536)
         )
         result = graph.invoke(
             {"ticket_id": ticket.id, "customer_id": customer_id, "message": ticket.message}
@@ -197,7 +196,7 @@ def test_failed_cancel_is_not_reported_as_success(monkeypatch) -> None:
         return CancelActionOut(ok=False, status="failed", error="Forced cancel failure")
 
     monkeypatch.setattr(support_graph, "cancel_subscription_op", failing_cancel)
-    ticket_spec = TICKETS_15[8]  # T09: explicit cancellation request
+    ticket_spec = TICKETS_15[8]  # T09
     customer_id = UUID(ticket_spec["customer_id"])
 
     with SessionLocal() as db:
@@ -206,12 +205,13 @@ def test_failed_cancel_is_not_reported_as_success(monkeypatch) -> None:
             customer_id=customer_id,
             message=ticket_spec["message"],
             status="open",
+            created_at=FIXED_NOW,
         )
         db.add(ticket)
         db.commit()
 
         graph = support_graph.build_support_graph(
-            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536), now=FIXED_NOW
+            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536)
         )
         result = graph.invoke(
             {"ticket_id": ticket.id, "customer_id": customer_id, "message": ticket.message}
@@ -239,7 +239,6 @@ def test_ok_true_without_db_write_escalates_and_logs(monkeypatch) -> None:
     from app.tools.schemas import RefundActionOut
 
     def lying_refund(*args, **kwargs):
-        # Reports ok=True without writing anything to Postgres.
         return RefundActionOut(ok=True, status="completed", refund_id=uuid4(), amount_paise=99900)
 
     monkeypatch.setattr(support_graph, "refund_payment_op", lying_refund)
@@ -252,12 +251,13 @@ def test_ok_true_without_db_write_escalates_and_logs(monkeypatch) -> None:
             customer_id=customer_id,
             message=ticket_spec["message"],
             status="open",
+            created_at=FIXED_NOW,
         )
         db.add(ticket)
         db.commit()
 
         graph = support_graph.build_support_graph(
-            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536), now=FIXED_NOW
+            db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536)
         )
         result = graph.invoke(
             {"ticket_id": ticket.id, "customer_id": customer_id, "message": ticket.message}
@@ -278,3 +278,71 @@ def test_ok_true_without_db_write_escalates_and_logs(monkeypatch) -> None:
         ).all()
         assert len(esc_logs) == 1
         assert esc_logs[0].status == "succeeded"
+
+
+@pytest.mark.parametrize(
+    ("submitted_at", "expected_action"),
+    [
+        # Kabir paid on 2026-12-25. Day 14 = 2027-01-08 (inclusive -> request_approval)
+        (datetime(2027, 1, 8, 23, 59, 0, tzinfo=UTC), "request_approval"),
+        # Day 15 = 2027-01-09 (even just after midnight UTC -> deny)
+        (datetime(2027, 1, 9, 0, 1, 0, tzinfo=UTC), "deny"),
+    ],
+)
+def test_refund_14_calendar_day_boundary(submitted_at: datetime, expected_action: str) -> None:
+    ticket_spec = TICKETS_15[5]  # T06: Kabir non-duplicate refund request (paid 2026-12-25)
+    customer_id = UUID(ticket_spec["customer_id"])
+
+    with SessionLocal() as db:
+        ticket = Ticket(
+            id=uuid4(),
+            customer_id=customer_id,
+            message=ticket_spec["message"],
+            status="open",
+            created_at=submitted_at,
+        )
+        db.add(ticket)
+        db.commit()
+
+        graph = build_support_graph(db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536))
+        result = graph.invoke(
+            {"ticket_id": ticket.id, "customer_id": customer_id, "message": ticket.message}
+        )
+
+        assert result["final_action"] == expected_action
+        assert len(db.scalars(select(Refund)).all()) == 1
+
+
+def test_running_same_approval_ticket_twice_reuses_single_approval() -> None:
+    ticket_spec = TICKETS_15[2]  # T03: Priya duplicate > Rs 2,000 -> request_approval
+    customer_id = UUID(ticket_spec["customer_id"])
+
+    with SessionLocal() as db:
+        ticket = Ticket(
+            id=uuid4(),
+            customer_id=customer_id,
+            message=ticket_spec["message"],
+            status="open",
+            created_at=FIXED_NOW,
+        )
+        ticket_id = ticket.id
+        db.add(ticket)
+        db.commit()
+
+        graph = build_support_graph(db, MockSupportLLM(), MockEmbeddingProvider(dimensions=1536))
+        first = graph.invoke(
+            {"ticket_id": ticket_id, "customer_id": customer_id, "message": ticket.message}
+        )
+        second = graph.invoke(
+            {"ticket_id": ticket_id, "customer_id": customer_id, "message": ticket.message}
+        )
+
+        assert first["final_action"] == "request_approval"
+        assert first["idempotent_replay"] is False
+        assert second["final_action"] == "request_approval"
+        assert second["idempotent_replay"] is True
+        assert first["approval_id"] == second["approval_id"]
+
+        approvals = db.scalars(select(Approval).where(Approval.ticket_id == ticket_id)).all()
+        assert len(approvals) == 1
+        assert len(db.scalars(select(Refund)).all()) == 1
