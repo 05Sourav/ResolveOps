@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.agent.retry import call_with_retry
 from app.agent.support_llm import SupportLLMProvider
 from app.db.models import Approval, Ticket
 from app.policy.gate import (
@@ -45,6 +46,8 @@ MAX_STEPS = 8
 MAX_RETRIES = 2
 MAX_LATENCY_SECONDS = 30.0
 MAX_TOKENS = 8_000
+DEFAULT_CALL_TIMEOUT_SECONDS = 10.0
+DEFAULT_RETRY_DELAY_SECONDS = 0.1
 
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -135,8 +138,11 @@ def build_support_graph(
     *,
     checkpointer=None,
     max_steps: int = MAX_STEPS,
+    max_retries: int = MAX_RETRIES,
     max_tokens: int = MAX_TOKENS,
     max_seconds: float = MAX_LATENCY_SECONDS,
+    call_timeout_seconds: float = DEFAULT_CALL_TIMEOUT_SECONDS,
+    retry_delay_seconds: float = DEFAULT_RETRY_DELAY_SECONDS,
     now=None,
 ):
     """Build and compile the full Phase 3 LangGraph support operations workflow."""
@@ -172,11 +178,30 @@ def build_support_graph(
                 "injection_reason": f"External UUID referenced: {sorted(other_uuids)}",
             }
 
-        if hasattr(llm, "classify_support_ticket_with_usage"):
-            category, classify_tokens = llm.classify_support_ticket_with_usage(message)
-        else:
-            category = llm.classify_support_ticket(message)
-            classify_tokens = 0
+        def _classify():
+            if hasattr(llm, "classify_support_ticket_with_usage"):
+                return llm.classify_support_ticket_with_usage(message)
+            return llm.classify_support_ticket(message), 0
+
+        try:
+            (category, classify_tokens), retries_used = call_with_retry(
+                _classify,
+                max_retries=max_retries,
+                timeout_seconds=call_timeout_seconds,
+                retry_delay_seconds=retry_delay_seconds,
+            )
+        except Exception:
+            return {
+                "started_at": started_at,
+                "steps": state.get("steps", 0) + 1,
+                "retries": state.get("retries", 0) + max_retries,
+                "tokens_used": state.get("tokens_used", 0),
+                "budget_exceeded": True,
+                "category": "escalation",
+                "injection_flagged": False,
+                "injection_reason": "Classifier failed or timed out after retries.",
+            }
+
         if category not in {
             "duplicate_charge",
             "refund_request",
@@ -189,7 +214,7 @@ def build_support_graph(
         return {
             "started_at": started_at,
             "steps": state.get("steps", 0) + 1,
-            "retries": state.get("retries", 0),
+            "retries": state.get("retries", 0) + retries_used,
             "tokens_used": state.get("tokens_used", 0) + classify_tokens,
             "category": category,
             "injection_flagged": False,
@@ -277,17 +302,33 @@ def build_support_graph(
                 "proposal_reason": state.get("injection_reason") or "Escalation requested.",
             }
 
-        proposal = llm.propose_support_action(
-            category=state.get("category", "escalation"),
-            message=state["message"],
-            subscriptions=state.get("subscriptions", []),
-            payments=state.get("payments", []),
-            policy_chunks=state.get("policy_chunks", []),
-        )
+        try:
+            proposal, retries_used = call_with_retry(
+                lambda: llm.propose_support_action(
+                    category=state.get("category", "escalation"),
+                    message=state["message"],
+                    subscriptions=state.get("subscriptions", []),
+                    payments=state.get("payments", []),
+                    policy_chunks=state.get("policy_chunks", []),
+                ),
+                max_retries=max_retries,
+                timeout_seconds=call_timeout_seconds,
+                retry_delay_seconds=retry_delay_seconds,
+            )
+        except Exception:
+            return {
+                "steps": state.get("steps", 0) + 1,
+                "retries": state.get("retries", 0) + max_retries,
+                "budget_exceeded": True,
+                "proposed_action": "escalate",
+                "proposal_payload": {},
+                "proposal_reason": "Model proposal failed or timed out after retries.",
+            }
         new_tokens = state.get("tokens_used", 0) + proposal.tokens_used
         if new_tokens > max_tokens:
             return {
                 "steps": state.get("steps", 0) + 1,
+                "retries": state.get("retries", 0) + retries_used,
                 "tokens_used": new_tokens,
                 "budget_exceeded": True,
                 "proposed_action": "escalate",
@@ -297,6 +338,7 @@ def build_support_graph(
 
         return {
             "steps": state.get("steps", 0) + 1,
+            "retries": state.get("retries", 0) + retries_used,
             "tokens_used": new_tokens,
             "proposed_action": proposal.action,
             "proposal_payload": proposal.payload,
@@ -336,33 +378,64 @@ def build_support_graph(
         customer_id = state["customer_id"]
 
         if gate.decision == "allow_execute" and gate.action == "refund_payment":
-            res = refund_payment_op(
-                db,
-                ticket_id=ticket_id,
-                customer_id=customer_id,
-                payment_id=gate.target_id,  # type: ignore[arg-type]
-                amount_paise=gate.amount_paise or 0,
-                reason=gate.reason,
-                idempotency_key=gate.idempotency_key or f"refund:{customer_id}:{gate.target_id}",
-            )
+            idem_key = gate.idempotency_key or f"refund:{customer_id}:{gate.target_id}"
+            try:
+                res, retries_used = call_with_retry(
+                    lambda: refund_payment_op(
+                        db,
+                        ticket_id=ticket_id,
+                        customer_id=customer_id,
+                        payment_id=gate.target_id,  # type: ignore[arg-type]
+                        amount_paise=gate.amount_paise or 0,
+                        reason=gate.reason,
+                        idempotency_key=idem_key,
+                    ),
+                    max_retries=max_retries,
+                    timeout_seconds=call_timeout_seconds,
+                    retry_delay_seconds=retry_delay_seconds,
+                )
+            except Exception as exc:
+                return {
+                    "steps": state.get("steps", 0) + 1,
+                    "retries": state.get("retries", 0) + max_retries,
+                    "execution_result": {"ok": False, "status": "error", "error": str(exc)},
+                    "refund_id": None,
+                    "idempotent_replay": False,
+                }
             return {
                 "steps": state.get("steps", 0) + 1,
+                "retries": state.get("retries", 0) + retries_used,
                 "execution_result": res.model_dump(mode="json"),
                 "refund_id": res.refund_id,
                 "idempotent_replay": res.idempotent_replay,
             }
 
         if gate.decision == "allow_execute" and gate.action == "cancel_subscription":
-            res = cancel_subscription_op(
-                db,
-                ticket_id=ticket_id,
-                customer_id=customer_id,
-                subscription_id=gate.target_id,  # type: ignore[arg-type]
-                reason=gate.reason,
-                idempotency_key=gate.idempotency_key or f"cancel:{customer_id}:{gate.target_id}",
-            )
+            idem_key = gate.idempotency_key or f"cancel:{customer_id}:{gate.target_id}"
+            try:
+                res, retries_used = call_with_retry(
+                    lambda: cancel_subscription_op(
+                        db,
+                        ticket_id=ticket_id,
+                        customer_id=customer_id,
+                        subscription_id=gate.target_id,  # type: ignore[arg-type]
+                        reason=gate.reason,
+                        idempotency_key=idem_key,
+                    ),
+                    max_retries=max_retries,
+                    timeout_seconds=call_timeout_seconds,
+                    retry_delay_seconds=retry_delay_seconds,
+                )
+            except Exception as exc:
+                return {
+                    "steps": state.get("steps", 0) + 1,
+                    "retries": state.get("retries", 0) + max_retries,
+                    "execution_result": {"ok": False, "status": "error", "error": str(exc)},
+                    "idempotent_replay": False,
+                }
             return {
                 "steps": state.get("steps", 0) + 1,
+                "retries": state.get("retries", 0) + retries_used,
                 "execution_result": res.model_dump(mode="json"),
                 "idempotent_replay": res.idempotent_replay,
             }
@@ -565,17 +638,32 @@ def build_support_graph(
         ):
             return {"steps": state.get("steps", 0) + 1, "execution_result": None}
 
-        res = refund_payment_op(
-            db,
-            ticket_id=state["ticket_id"],
-            customer_id=state["customer_id"],
-            payment_id=recheck.payment_id,
-            amount_paise=recheck.amount_paise,
-            reason=recheck.reason,
-            idempotency_key=recheck.idempotency_key,
-        )
+        try:
+            res, retries_used = call_with_retry(
+                lambda: refund_payment_op(
+                    db,
+                    ticket_id=state["ticket_id"],
+                    customer_id=state["customer_id"],
+                    payment_id=recheck.payment_id,  # type: ignore[arg-type]
+                    amount_paise=recheck.amount_paise or 0,
+                    reason=recheck.reason,
+                    idempotency_key=recheck.idempotency_key or "",
+                ),
+                max_retries=max_retries,
+                timeout_seconds=call_timeout_seconds,
+                retry_delay_seconds=retry_delay_seconds,
+            )
+        except Exception as exc:
+            return {
+                "steps": state.get("steps", 0) + 1,
+                "retries": state.get("retries", 0) + max_retries,
+                "execution_result": {"ok": False, "status": "error", "error": str(exc)},
+                "refund_id": None,
+                "idempotent_replay": False,
+            }
         return {
             "steps": state.get("steps", 0) + 1,
+            "retries": state.get("retries", 0) + retries_used,
             "execution_result": res.model_dump(mode="json"),
             "refund_id": res.refund_id,
             "idempotent_replay": res.idempotent_replay,
